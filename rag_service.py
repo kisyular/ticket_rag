@@ -6,7 +6,9 @@ import chromadb
 from sentence_transformers import SentenceTransformer
 from datetime import datetime
 from typing import List, Dict, Any, Optional
-import json
+import logging
+
+logger = logging.getLogger(__name__)
 
 
 class TicketRAGService:
@@ -26,25 +28,20 @@ class TicketRAGService:
             model_name: Sentence transformer model to use
         """
         # Initialize embedding model (runs locally on CPU/GPU)
-        print(f"Loading embedding model: {model_name}")
+        logger.info(f"Loading embedding model: {model_name}")
         self.embedding_model = SentenceTransformer(model_name)
         
         # Initialize ChromaDB (persistent storage)
         self.chroma_client = chromadb.PersistentClient(path="./chroma_db")
         
         # Get or create collection
-        try:
-            self.collection = self.chroma_client.get_collection(name=collection_name)
-            print(f"Loaded existing collection: {collection_name}")
-        except:
-            self.collection = self.chroma_client.create_collection(
-                name=collection_name,
-                metadata={
-                    "description": "Ticket system embeddings",
-                    "hnsw:space": "cosine"  # Use cosine similarity (better for text)
-                }
-            )
-            print(f"Created new collection: {collection_name}")
+        self.collection = self.chroma_client.get_or_create_collection(
+            name=collection_name,
+            metadata={
+                "description": "Ticket system embeddings",
+                "hnsw:space": "cosine"  # Use cosine similarity (better for text)
+            }
+        )
 
     def format_ticket_for_embedding(self, ticket_data: Dict[str, Any]) -> str:
         """
@@ -130,11 +127,11 @@ CC Non-Admins: {', '.join(cc_non_admins) if cc_non_admins else 'None'}
                 metadatas=[metadata]
             )
 
-            print(f"Added/Updated ticket #{ticket_id}")
+            logger.info(f"Added/Updated ticket #{ticket_id}")
             return True
 
-        except Exception as e:
-            print(f"Error adding ticket: {e}")
+        except Exception:
+            logger.exception("Error adding ticket")
             return False
 
     def add_tickets_bulk(self, tickets_data: List[Dict[str, Any]]) -> int:
@@ -152,7 +149,7 @@ CC Non-Admins: {', '.join(cc_non_admins) if cc_non_admins else 'None'}
             if self.add_ticket(ticket_data):
                 success_count += 1
 
-        print(f"Successfully added {success_count}/{len(tickets_data)} tickets")
+        logger.info(f"Successfully added {success_count}/{len(tickets_data)} tickets")
         return success_count
 
     def search_tickets(
@@ -160,7 +157,8 @@ CC Non-Admins: {', '.join(cc_non_admins) if cc_non_admins else 'None'}
         query: str,
         n_results: int = 5,
         filter_status: Optional[str] = None,
-        filter_priority: Optional[str] = None
+        filter_priority: Optional[str] = None,
+        allowed_ticket_ids: Optional[List[str]] = None
     ) -> List[Dict[str, Any]]:
         """
         Search for relevant tickets using semantic search
@@ -170,26 +168,38 @@ CC Non-Admins: {', '.join(cc_non_admins) if cc_non_admins else 'None'}
             n_results: Number of results to return
             filter_status: Optional status filter ('open', 'in_progress', 'closed')
             filter_priority: Optional priority filter ('low', 'medium', 'high', 'urgent')
+            allowed_ticket_ids: Only search these tickets. None means no
+                restriction; an empty list matches nothing.
 
         Returns:
             List of matching tickets with relevance scores
         """
+        if allowed_ticket_ids is not None and not allowed_ticket_ids:
+            return []
+
         try:
             # Generate query embedding
             query_embedding = self.embedding_model.encode(query).tolist()
 
-            # Build filter
-            where_filter = {}
+            # Build filter. Chroma needs $and when there is more than one condition.
+            conditions = []
             if filter_status:
-                where_filter['status'] = filter_status
+                conditions.append({'status': filter_status})
             if filter_priority:
-                where_filter['priority'] = filter_priority
+                conditions.append({'priority': filter_priority})
+            if allowed_ticket_ids is not None:
+                conditions.append({'ticket_id': {'$in': [str(i) for i in allowed_ticket_ids]}})
+
+            if len(conditions) > 1:
+                where_filter = {'$and': conditions}
+            else:
+                where_filter = conditions[0] if conditions else None
 
             # Search in ChromaDB
             results = self.collection.query(
                 query_embeddings=[query_embedding],
                 n_results=n_results,
-                where=where_filter if where_filter else None
+                where=where_filter
             )
 
             # Format results
@@ -215,9 +225,9 @@ CC Non-Admins: {', '.join(cc_non_admins) if cc_non_admins else 'None'}
 
             return formatted_results
 
-        except Exception as e:
-            print(f"Error searching tickets: {e}")
-            return []
+        except Exception:
+            logger.exception("Error searching tickets")
+            raise
 
     def delete_ticket(self, ticket_id: str) -> bool:
         """
@@ -231,10 +241,10 @@ CC Non-Admins: {', '.join(cc_non_admins) if cc_non_admins else 'None'}
         """
         try:
             self.collection.delete(ids=[str(ticket_id)])
-            print(f"Deleted ticket #{ticket_id}")
+            logger.info(f"Deleted ticket #{ticket_id}")
             return True
-        except Exception as e:
-            print(f"Error deleting ticket: {e}")
+        except Exception:
+            logger.exception("Error deleting ticket")
             return False
 
     def get_collection_stats(self) -> Dict[str, Any]:
@@ -250,6 +260,6 @@ CC Non-Admins: {', '.join(cc_non_admins) if cc_non_admins else 'None'}
                 'total_tickets': count,
                 'collection_name': self.collection.name
             }
-        except Exception as e:
-            print(f"Error getting stats: {e}")
+        except Exception:
+            logger.exception("Error getting stats")
             return {}
